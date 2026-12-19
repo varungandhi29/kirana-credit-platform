@@ -1,0 +1,88 @@
+name: CI/CD — Lint, Test, Build & Smoke Deploy
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  lint-and-test:
+    name: Lint & Automated Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package & dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Run pytest (retention, soft-delete, restore, probes, metrics)
+        run: pytest -v --tb=short
+
+  build-and-smoke:
+    name: Docker Build & Live Health Smoke Test
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t kirana-credit-api:${{ github.sha }} .
+
+      - name: Run container and verify live health, readiness & metrics
+        run: |
+          docker run -d --name kirana-smoke \
+            -p 8000:8000 \
+            -e APP_ENV=production \
+            -e APP_VERSION=${{ github.sha }} \
+            -e KIRANA_API_KEY=ci-smoke-key \
+            kirana-credit-api:${{ github.sha }}
+
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8000/health/ready; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "=== LIVENESS ==="
+          curl -sf http://127.0.0.1:8000/health/live
+          echo ""
+          echo "=== READINESS ==="
+          curl -sf http://127.0.0.1:8000/health/ready
+          echo ""
+          echo "=== METRICS (sample) ==="
+          curl -sf http://127.0.0.1:8000/metrics | grep "^kirana_" | head -n 10
+
+          echo "=== API SMOKE (CREATE -> SOFT DELETE -> RESTORE) ==="
+          BID=$(curl -sf -X POST http://127.0.0.1:8000/api/v1/borrowers \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ci-smoke-key" \
+            -H "X-Actor: ci_verifier" \
+            -d '{"shop_name":"Patel Kirana","owner_name":"Ramesh Patel","phone":"9876543210","city":"Surat"}' \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+          curl -sf -X DELETE "http://127.0.0.1:8000/api/v1/borrowers/${BID}" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ci-smoke-key" \
+            -H "X-Actor: ci_verifier" \
+            -d '{"reason":"CI smoke retention test"}'
+          echo ""
+          curl -sf -X POST "http://127.0.0.1:8000/api/v1/borrowers/${BID}/restore" \
+            -H "X-API-Key: ci-smoke-key" \
+            -H "X-Actor: ci_verifier"
+          echo ""
+
+          docker logs kirana-smoke
+          docker rm -f kirana-smoke
